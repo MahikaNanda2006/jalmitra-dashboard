@@ -25,6 +25,25 @@ import {
   makeNormalBuildings,
   nowTime,
 } from './types';
+import {
+  generateAndSendInvoicePdf,
+} from './utils/invoicePdf';
+
+const TELEGRAM_BOT_TOKEN = '8796210486:AAFl76LwlAuwdQHc8dGZ1-Ufid0XTw8iPgo';
+const TELEGRAM_CHAT_ID = '-1005768127986';
+
+const sendToTelegram = (sender: string, message: string, clusterCode?: string) => {
+  const prefix = clusterCode ? `[${clusterCode}] ` : '';
+  fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: TELEGRAM_CHAT_ID,
+      text: `🤖 *${prefix}${sender}*\n${message}`,
+      parse_mode: 'Markdown',
+    }),
+  }).catch((err) => console.error('Telegram error:', err));
+};
 
 interface ClusterSnapshot {
   poolState: PoolState;
@@ -40,6 +59,7 @@ interface ClusterSnapshot {
   unloadSource: 'WAIT' | 'LIVE' | 'LOCAL';
   localLock: boolean;
   vendorCut: boolean;
+  bookingPromptSent: boolean;
 }
 
 const sumpFor = (b: Building, delivered: number) =>
@@ -135,35 +155,48 @@ export default function App() {
   // Where unload flow comes from: waiting for Wokwi, Wokwi live, or scripted local
   const unloadSource = useRef<'WAIT' | 'LIVE' | 'LOCAL'>('WAIT');
   const clusterSnapshots = useRef<Partial<Record<ClusterId, ClusterSnapshot>>>({});
+  const invoiceSentRef = useRef<boolean>(false);
+
+  // Telegram polling & live state refs
+  const lastUpdateId = useRef<number>(0);
+  const bootTimestampSec = useRef<number>(Math.floor(Date.now() / 1000));
+  const poolStateRef = useRef<PoolState>(poolState);
+  poolStateRef.current = poolState;
+  const buildingsRef = useRef<Building[]>(buildings);
+  buildingsRef.current = buildings;
+  const activeClusterRef = useRef<ClusterConfig>(activeCluster);
+  activeClusterRef.current = activeCluster;
+  const bookingPromptSentRef = useRef<boolean>(false);
 
   const addLog = useCallback((sender: string, message: string, direction: 'OUTBOUND' | 'INBOUND') => {
     idCounter.current += 1;
     const entry: WhatsAppLog = { id: `w-${Date.now()}-${idCounter.current}`, time: nowTime(), sender, message, direction };
     setWaLogs((logs) => [entry, ...logs]);
+
+    if (direction === 'OUTBOUND') {
+      sendToTelegram(sender, message, activeClusterRef.current.code);
+    }
   }, []);
 
-  const schedule = (fn: () => void, ms: number) => {
-    timeouts.current.push(window.setTimeout(fn, ms));
-  };
-  const clearScheduled = () => {
+  const clearScheduled = useCallback(() => {
     timeouts.current.forEach((t) => window.clearTimeout(t));
     timeouts.current = [];
-  };
-  useEffect(() => clearScheduled, []);
+  }, []);
+  useEffect(() => clearScheduled, [clearScheduled]);
 
   // NEVER add custom Content-Type headers to fetch POST calls (triggers CORS preflight on Lambda Function URLs)
-  const callBackend = (path: string) => {
-    if (!activeCluster.isLiveLambda || apiMode !== 'LIVE' || !liveEndpoint.trim()) return;
+  const callBackend = useCallback((path: string) => {
+    if (!activeClusterRef.current.isLiveLambda || apiMode !== 'LIVE' || !liveEndpoint.trim()) return;
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
     setSyncStatus(`Sending ${path}...`);
     fetch(`${cleanBase}${path}`, { method: 'POST' })
       .then((res) => setSyncStatus(res.ok ? `Connected • 200 OK (${path})` : `HTTP ${res.status} on ${path}`))
       .catch(() => setSyncStatus(`CORS/Network blocked on ${path}`));
-  };
+  }, [apiMode, liveEndpoint]);
 
   // One-off read of the Wokwi sensor number (used by button 1). Returns null if unavailable.
   const readSensor = async (): Promise<number | null> => {
-    if (!activeCluster.isLiveLambda || apiMode !== 'LIVE' || !liveEndpoint.trim()) return null;
+    if (!activeClusterRef.current.isLiveLambda || apiMode !== 'LIVE' || !liveEndpoint.trim()) return null;
     const cleanBase = liveEndpoint.trim().replace(/\/+$/, '');
     try {
       const res = await fetch(`${cleanBase}/state`);
@@ -176,7 +209,7 @@ export default function App() {
     }
   };
 
-  const takeLocalControl = () => {
+  const takeLocalControl = useCallback(() => {
     checkId.current += 1;
     liveFlowRef.current = 0;
     tankerTotal.current = 0;
@@ -187,7 +220,7 @@ export default function App() {
     phaseRef.current = 'IDLE';
     setShortStop(false);
     setTelemetrySource('LOCAL_FALLBACK');
-  };
+  }, []);
 
   const handleClusterSwitch = (nextId: ClusterId) => {
     if (nextId === activeClusterId) return;
@@ -209,6 +242,7 @@ export default function App() {
       unloadSource: unloadSource.current,
       localLock: localLock.current,
       vendorCut: vendorCut.current,
+      bookingPromptSent: bookingPromptSentRef.current,
     };
 
     const nextCluster = CLUSTERS[nextId];
@@ -227,6 +261,7 @@ export default function App() {
       unloadSource.current = saved.unloadSource;
       localLock.current = saved.localLock;
       vendorCut.current = saved.vendorCut;
+      bookingPromptSentRef.current = saved.bookingPromptSent;
     } else {
       setPoolState('IDLE');
       setPollSecondsLeft(0);
@@ -241,6 +276,7 @@ export default function App() {
       unloadSource.current = nextCluster.isLiveLambda ? 'WAIT' : 'LOCAL';
       localLock.current = false;
       vendorCut.current = false;
+      bookingPromptSentRef.current = false;
     }
     zeroTicks.current = 0;
     waitTicks.current = 0;
@@ -296,7 +332,7 @@ export default function App() {
           setPollSecondsLeft(0);
           addLog(
             'IoT Sensor (ESP32)',
-            `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into Cluster #B4 sumps...`,
+            `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into ${activeCluster.code} sumps...`,
             'OUTBOUND'
           );
         }
@@ -322,7 +358,7 @@ export default function App() {
     }, 3000);
 
     return () => clearInterval(pollInterval);
-  }, [activeCluster.isLiveLambda, apiMode, liveEndpoint, addLog]);
+  }, [activeCluster.isLiveLambda, activeCluster.code, apiMode, liveEndpoint, addLog]);
 
   // 2a. Poll countdown
   useEffect(() => {
@@ -363,7 +399,7 @@ export default function App() {
     return () => clearInterval(t);
   }, [poolState, fraudMode, activeCluster.fraudTargetId]);
 
-  // 2c. Completion -> VERIFIED or DISPUTED
+  // 2c. Completion -> VERIFIED or DISPUTED + Auto-Send PDF to Telegram
   useEffect(() => {
     if (poolState !== 'UNLOADING' || tankerTotal.current <= 0) return;
     const opted = buildings.filter((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
@@ -373,55 +409,113 @@ export default function App() {
     );
     if (!allDone && !shortStop) return;
 
-    phaseRef.current = 'IDLE'; // finished: Wokwi no longer drives the dashboard until the next stage
+    phaseRef.current = 'IDLE';
 
     const totalOrd = buildings.reduce((s, b) => s + b.orderedLiters, 0);
     const totalDel = buildings.reduce((s, b) => s + b.deliveredLiters, 0);
     const saved = Math.round((totalOrd / 1000) * SAVINGS_PER_KL);
     const shorted = opted.filter((b) => b.deliveredLiters < b.orderedLiters);
 
+    let finalState: PoolState;
+    let finalBuildings: Building[];
+
     if (shorted.length > 0) {
       const first = shorted[0];
       const deficit = shorted.reduce((s, b) => s + (b.orderedLiters - b.deliveredLiters), 0);
       const withheld = Math.round((deficit / 1000) * SAVINGS_PER_KL);
-      setBuildings((prev) =>
-        prev.map((b) =>
-          shorted.some((s) => s.id === b.id)
-            ? { ...b, flowLpm: 0, pipelineStatus: 'DISPUTED' }
-            : { ...b, flowLpm: 0 }
-        )
+      finalBuildings = buildings.map((b) =>
+        shorted.some((s) => s.id === b.id)
+          ? { ...b, flowLpm: 0, pipelineStatus: 'DISPUTED' }
+          : { ...b, flowLpm: 0 }
       );
-      setPoolState('DISPUTED');
+      finalState = 'DISPUTED';
+      setBuildings(finalBuildings);
+      setPoolState(finalState);
       addLog(
         'AuditLambda (FRAUD ALERT)',
         `🚨 SHORT-DELIVERY DETECTED by ESP32 flow meter! ${first.name} received ${first.deliveredLiters.toLocaleString()} L vs ${first.orderedLiters.toLocaleString()} L ordered (-${deficit.toLocaleString()} L deficit). Auto-withheld ₹${withheld} from vendor payout.`,
         'OUTBOUND'
       );
     } else {
-      setPoolState('VERIFIED');
+      finalBuildings = buildings.map((b) => ({ ...b, flowLpm: 0 }));
+      finalState = 'VERIFIED';
+      setBuildings(finalBuildings);
+      setPoolState(finalState);
       addLog(
         'AuditLambda',
         `✅ Unload verified via ESP32 flow sensor! ${totalDel.toLocaleString()} L delivered (100% match). Cluster saved ₹${saved.toLocaleString()} vs solo surge tankers. Itemized receipts dispatched.`,
         'OUTBOUND'
       );
     }
-  }, [buildings, poolState, fraudMode, shortStop, addLog, activeCluster.fraudTargetId]);
 
-  // ---------- Demo triggers ----------
+    if (!invoiceSentRef.current) {
+      invoiceSentRef.current = true;
+      generateAndSendInvoicePdf({
+        cluster: activeCluster,
+        buildings: finalBuildings,
+        poolState: finalState,
+        tankerPlate,
+      }).then((ok) => {
+        if (ok) {
+          setWaLogs((logs) => [
+            {
+              id: `w-pdf-${Date.now()}`,
+              time: nowTime(),
+              sender: 'AuditLambda (PDF)',
+              message: `📄 Split-Invoice & ESP32 Audit PDF automatically uploaded to Telegram (${activeCluster.code}).`,
+              direction: 'OUTBOUND',
+            },
+            ...logs,
+          ]);
+        }
+      });
+    }
+  }, [buildings, poolState, fraudMode, shortStop, addLog, activeCluster, tankerPlate]);
+
+  // 2d. Notify Telegram automatically once all societies in the active cluster have replied
+  useEffect(() => {
+    if (poolState !== 'POLLING' || bookingPromptSentRef.current) return;
+    const allResponded = buildings.every((b) => b.optInStatus !== 'PENDING');
+    if (!allResponded) return;
+
+    bookingPromptSentRef.current = true;
+    const optedList = buildings.filter((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
+    const totalLiters = optedList.reduce((sum, b) => sum + b.orderedLiters, 0);
+
+    if (totalLiters > 0) {
+      const summary = optedList.map((b) => `• ${b.name}: ${b.orderedLiters.toLocaleString()} L`).join('\n');
+      addLog(
+        'JalMitra Bot',
+        `📊 *All ${buildings.length} societies have responded!*\n${summary}\n\n*Total Pooled Volume:* ${totalLiters.toLocaleString()} L\nCluster Lead: Reply *"BOOK"* to dispatch tanker ${TANKER}.`,
+        'OUTBOUND'
+      );
+    } else {
+      addLog(
+        'JalMitra Bot',
+        'ℹ️ All societies declined the tanker pool. No bulk tanker booking required.',
+        'OUTBOUND'
+      );
+    }
+  }, [buildings, poolState, addLog]);
+
+  // ---------- Demo & Telegram triggers ----------
 
   // Button 1: read the Wokwi number (B4 live). Below the threshold = water cut, otherwise normal supply.
-  const handleTriggerCron = async () => {
+  const handleTriggerCron = useCallback(async () => {
     clearScheduled();
     takeLocalControl();
     localLock.current = false;
+    bookingPromptSentRef.current = false;
+    invoiceSentRef.current = false;
+    const cluster = activeClusterRef.current;
     const myCheck = checkId.current;
     setFraudMode(false);
     setPollSecondsLeft(0);
     setTankerPlate('—');
     setPoolState('IDLE');
-    setBuildings(makeBaseBuildings(activeCluster));
+    setBuildings(makeBaseBuildings(cluster));
 
-    if (activeCluster.isLiveLambda) {
+    if (cluster.isLiveLambda) {
       setSyncStatus('Reading municipal inlet sensor...');
       const reading = await readSensor();
       if (myCheck !== checkId.current) return; // Reset or another button was pressed meanwhile
@@ -435,7 +529,7 @@ export default function App() {
 
       // Normal supply: no tanker needed
       if (reading !== null && reading >= CUT_THRESHOLD_LPM) {
-        setBuildings(makeNormalBuildings(activeCluster));
+        setBuildings(makeNormalBuildings(cluster));
         setPoolState('MUNICIPAL_ACTIVE');
         setSyncStatus(`Connected • 200 OK (municipal inlet ${reading} L/min)`);
         addLog(
@@ -447,58 +541,24 @@ export default function App() {
       }
       callBackend('/demo/trigger-cron');
     } else {
-      setSyncStatus(`Simulated Cluster (${activeCluster.code}) • Poll Open`);
+      setSyncStatus(`Simulated Cluster (${cluster.code}) • Poll Open`);
     }
 
-    // Supply cut: start the bot and the poll
+    // Supply cut: start the bot and the poll (waits for real Telegram replies)
     setPoolState('POLLING');
     setPollSecondsLeft(300);
+    const exampleSociety = cluster.societies[0]?.id ?? 'OAKWOOD';
+    const declineSociety = cluster.societies.find((s) => s.orderLiters === 0)?.id ?? cluster.societies[1]?.id ?? 'SUNSHINE';
     addLog(
       'JalMitra Bot',
-      `🚨 Municipal supply cut detected in ${activeCluster.code}! Reply "YES <liters>" or "NO" before cutoff to join bulk tanker pool.`,
+      `🚨 *Municipal supply cut detected in ${cluster.code}!*\nReply in this chat to join the bulk tanker pool:\n• \`YES <liters>\` (or \`${exampleSociety} YES 10000\`)\n• \`NO\` (or \`${declineSociety} NO\`)`,
       'OUTBOUND'
     );
+  }, [addLog, callBackend, clearScheduled, takeLocalControl]);
 
-    const cutSocieties = activeCluster.societies.filter((s) => s.orderLiters > 0);
-    const flowingSocieties = activeCluster.societies.filter((s) => s.orderLiters === 0);
-
-    if (cutSocieties[0]) {
-      const s0 = cutSocieties[0];
-      schedule(() => {
-        setBuildings((prev) =>
-          prev.map((b) =>
-            b.id === s0.id ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: s0.orderLiters } : b
-          )
-        );
-        addLog(s0.isClusterLead ? `${s0.name} (Lead)` : s0.name, `YES ${s0.orderLiters}`, 'INBOUND');
-      }, 900);
-    }
-
-    if (cutSocieties[1]) {
-      const s1 = cutSocieties[1];
-      schedule(() => {
-        setBuildings((prev) =>
-          prev.map((b) =>
-            b.id === s1.id ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: s1.orderLiters } : b
-          )
-        );
-        addLog(s1.name, `YES ${s1.orderLiters}`, 'INBOUND');
-      }, 2200);
-    }
-
-    if (flowingSocieties[0]) {
-      const sf = flowingSocieties[0];
-      schedule(() => {
-        setBuildings((prev) =>
-          prev.map((b) => (b.id === sf.id ? { ...b, optInStatus: 'DECLINED' } : b))
-        );
-        addLog(sf.name, `NO (Sump at ${sf.crisisSump}%)`, 'INBOUND');
-      }, 3500);
-    }
-  };
-
-  const handleForceCutoff = () => {
-    if (poolState === 'MUNICIPAL_ACTIVE') return;
+  const handleForceCutoff = useCallback((triggeredFromTelegram = false) => {
+    if (poolStateRef.current === 'MUNICIPAL_ACTIVE') return;
+    const cluster = activeClusterRef.current;
     callBackend('/demo/force-cutoff');
     clearScheduled();
     takeLocalControl();
@@ -509,9 +569,19 @@ export default function App() {
     setPoolState('EN_ROUTE');
     setTankerPlate(TANKER);
 
-    const templateById = new Map(activeCluster.societies.map((s) => [s.id, s]));
-    setBuildings(
-      makeBaseBuildings(activeCluster).map((b) => {
+    const currentBuildings = buildingsRef.current;
+    const hasRealOptIns = triggeredFromTelegram && currentBuildings.some((b) => b.optInStatus === 'OPTED_IN');
+
+    let updated: Building[];
+    if (hasRealOptIns) {
+      updated = currentBuildings.map((b) =>
+        b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0
+          ? { ...b, pipelineStatus: 'TANKER_EN_ROUTE' as const }
+          : { ...b, optInStatus: 'DECLINED' as const, orderedLiters: 0, pipelineStatus: 'CUT' as const }
+      );
+    } else {
+      const templateById = new Map(cluster.societies.map((s) => [s.id, s]));
+      updated = makeBaseBuildings(cluster).map((b) => {
         const tpl = templateById.get(b.id);
         const order = tpl?.orderLiters ?? 0;
         return order === 0
@@ -522,32 +592,41 @@ export default function App() {
               orderedLiters: order,
               pipelineStatus: 'TANKER_EN_ROUTE' as const,
             };
-      })
-    );
+      });
 
-    const remainingCut = activeCluster.societies.filter((s) => s.orderLiters > 0).slice(2);
-    remainingCut.forEach((s) => {
-      addLog(s.name, `YES ${s.orderLiters}`, 'INBOUND');
-    });
+      const remainingCut = cluster.societies.filter((s) => s.orderLiters > 0).slice(2);
+      remainingCut.forEach((s) => {
+        addLog(s.name, `YES ${s.orderLiters}`, 'INBOUND');
+      });
+    }
 
-    const lead = activeCluster.societies.find((s) => s.isClusterLead) ?? activeCluster.societies[0];
-    const clusterTotalOrder = activeCluster.societies.reduce((sum, s) => sum + s.orderLiters, 0);
+    setBuildings(updated);
+
+    const lead = cluster.societies.find((s) => s.isClusterLead) ?? cluster.societies[0];
+    const clusterTotalOrder = updated.reduce((sum, b) => sum + b.orderedLiters, 0);
     addLog(
       `${lead.name} (Cluster Lead)`,
       `BOOKED ${TANKER} • ${clusterTotalOrder.toLocaleString()} L Jumbo Tanker @ ₹950/10kL bulk rate (ETA 14 mins)`,
       'INBOUND'
     );
-  };
+    addLog(
+      'JalMitra Bot',
+      `🚛 *Tanker Dispatched!* Vehicle \`${TANKER}\` (${clusterTotalOrder.toLocaleString()} L) is en route to ${cluster.code}. Start ESP32 flow or reply *"UNLOAD"* to begin metered delivery.`,
+      'OUTBOUND'
+    );
+  }, [addLog, callBackend, clearScheduled, takeLocalControl]);
 
   // Button 3: Wokwi-driven (falls back to scripted) on B4; simulated flow on A2/C1.
   // Button 3b: scripted fraud, Wokwi ignored.
-  const handleSimulateUnload = (simulateShortDelivery = false) => {
-    if (poolState === 'MUNICIPAL_ACTIVE') return;
+  const handleSimulateUnload = useCallback((simulateShortDelivery = false, preserveCurrentOrders = false) => {
+    if (poolStateRef.current === 'MUNICIPAL_ACTIVE') return;
+    const cluster = activeClusterRef.current;
     callBackend('/demo/simulate-unload');
     clearScheduled();
     takeLocalControl();
+    invoiceSentRef.current = false;
     phaseRef.current = 'UNLOAD';
-    if (simulateShortDelivery || !activeCluster.isLiveLambda) {
+    if (simulateShortDelivery || !cluster.isLiveLambda) {
       localLock.current = simulateShortDelivery;
       unloadSource.current = 'LOCAL';
     } else {
@@ -559,42 +638,228 @@ export default function App() {
     setTankerPlate(TANKER);
     setPoolState('UNLOADING');
 
-    const templateById = new Map(activeCluster.societies.map((s) => [s.id, s]));
-    setBuildings(
-      makeBaseBuildings(activeCluster).map((b) => {
-        const tpl = templateById.get(b.id);
-        const order = tpl?.orderLiters ?? 0;
-        return order === 0
-          ? { ...b, optInStatus: 'DECLINED' as const, pipelineStatus: 'CUT' as const }
-          : {
-              ...b,
-              optInStatus: 'OPTED_IN' as const,
-              orderedLiters: order,
-              pipelineStatus: 'TANKER_EN_ROUTE' as const,
-            };
-      })
-    );
+    const currentBuildings = buildingsRef.current;
+    const hasOrders =
+      preserveCurrentOrders && currentBuildings.some((b) => b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0);
+
+    if (hasOrders) {
+      setBuildings(
+        currentBuildings.map((b) =>
+          b.optInStatus === 'OPTED_IN' && b.orderedLiters > 0
+            ? { ...b, pipelineStatus: 'TANKER_EN_ROUTE' as const }
+            : { ...b, pipelineStatus: 'CUT' as const }
+        )
+      );
+    } else {
+      const templateById = new Map(cluster.societies.map((s) => [s.id, s]));
+      setBuildings(
+        makeBaseBuildings(cluster).map((b) => {
+          const tpl = templateById.get(b.id);
+          const order = tpl?.orderLiters ?? 0;
+          return order === 0
+            ? { ...b, optInStatus: 'DECLINED' as const, pipelineStatus: 'CUT' as const }
+            : {
+                ...b,
+                optInStatus: 'OPTED_IN' as const,
+                orderedLiters: order,
+                pipelineStatus: 'TANKER_EN_ROUTE' as const,
+              };
+        })
+      );
+    }
+
     addLog(
       'IoT Sensor (ESP32)',
-      `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into ${activeCluster.code} sumps...`,
+      `📡 Tanker ${TANKER} manifold connected. Streaming live YF-DN40 flow pulses into ${cluster.code} sumps...`,
       'OUTBOUND'
     );
-  };
+  }, [addLog, callBackend, clearScheduled, takeLocalControl]);
 
-  const resetToIdle = () => {
+  const resetToIdle = useCallback(() => {
+    const cluster = activeClusterRef.current;
     clearScheduled();
     takeLocalControl();
     localLock.current = false;
+    bookingPromptSentRef.current = false;
+    invoiceSentRef.current = false;
     setFraudMode(false);
     setPoolState('IDLE');
     setPollSecondsLeft(0);
     setTankerPlate('—');
     setSyncStatus(
-      activeCluster.isLiveLambda ? 'Ready' : `Simulated Cluster (${activeCluster.code})`
+      cluster.isLiveLambda ? 'Ready' : `Simulated Cluster (${cluster.code})`
     );
-    setBuildings(makeBaseBuildings(activeCluster));
-    setWaLogs(makeInitialLogs(activeCluster));
-  };
+    setBuildings(makeBaseBuildings(cluster));
+    setWaLogs(makeInitialLogs(cluster));
+  }, [clearScheduled, takeLocalControl]);
+
+  // ---------- Incoming Telegram Reply Handler ----------
+  const handleTelegramReply = useCallback(
+    (senderName: string, rawText: string) => {
+      const clean = rawText.trim().toUpperCase();
+      const cluster = activeClusterRef.current;
+
+      // 1. Handle STATUS command anytime
+      if (clean === 'STATUS' || clean === '/STATUS') {
+        const list = buildingsRef.current
+          .map(
+            (b) =>
+              `• ${b.name}: ${b.optInStatus}${b.orderedLiters > 0 ? ` (${b.orderedLiters.toLocaleString()} L)` : ''} — Sump ${b.sumpPercent}%`
+          )
+          .join('\n');
+        addLog('JalMitra Bot', `📋 *${cluster.code} Status (${poolStateRef.current}):*\n${list}`, 'OUTBOUND');
+        return;
+      }
+
+      // 2. Handle START / CUT command
+      if (clean === 'CUT' || clean === '/START') {
+        addLog(`${senderName} (Telegram)`, rawText.trim(), 'INBOUND');
+        handleTriggerCron();
+        return;
+      }
+
+      // 3. Handle BOOK / DISPATCH command
+      if (clean.startsWith('BOOK') || clean.startsWith('DISPATCH')) {
+        addLog(`${senderName} (Telegram)`, rawText.trim(), 'INBOUND');
+        handleForceCutoff(true);
+        return;
+      }
+
+      // 4. Handle UNLOAD command
+      if (clean === 'UNLOAD' || clean === '/UNLOAD') {
+        addLog(`${senderName} (Telegram)`, rawText.trim(), 'INBOUND');
+        handleSimulateUnload(false, true);
+        return;
+      }
+
+      // 5. Handle YES <liters> or NO replies (matches any society ID or name in the active cluster)
+      const currentList = buildingsRef.current;
+      const matchedBuilding = currentList.find(
+        (b) =>
+          clean.includes(b.id.toUpperCase()) ||
+          clean.includes(b.name.toUpperCase().split(' ')[0])
+      );
+      const yesMatch = clean.match(/\bYES\b(?:\s*(\d+))?/);
+      const noMatch = clean.match(/\bNO\b/);
+
+      if (yesMatch || noMatch) {
+        if (poolStateRef.current === 'IDLE') {
+          setPoolState('POLLING');
+          setPollSecondsLeft(300);
+        }
+
+        const target = matchedBuilding ?? currentList.find((b) => b.optInStatus === 'PENDING');
+
+        if (!target) {
+          addLog(
+            'JalMitra Bot',
+            `⚠️ All ${currentList.length} societies have already responded. Reply *"BOOK"* to dispatch tanker ${TANKER}.`,
+            'OUTBOUND'
+          );
+          return;
+        }
+
+        if (yesMatch) {
+          const tpl = cluster.societies.find((s) => s.id === target.id);
+          const parsedLiters = yesMatch[1] ? parseInt(yesMatch[1], 10) : 0;
+          const liters = parsedLiters > 0 ? parsedLiters : tpl?.orderLiters || 8000;
+
+          addLog(`${target.name} (${senderName})`, `YES ${liters}`, 'INBOUND');
+
+          setBuildings((prev) =>
+            prev.map((b) =>
+              b.id === target.id ? { ...b, optInStatus: 'OPTED_IN', orderedLiters: liters } : b
+            )
+          );
+
+          const remaining = currentList.filter((b) => b.id !== target.id && b.optInStatus === 'PENDING');
+          if (remaining.length > 0) {
+            const nextNames = remaining.map((b) => b.name).join(', ');
+            addLog(
+              'JalMitra Bot',
+              `✅ *${target.name}* opted in for *${liters.toLocaleString()} L*.\nWaiting on: ${nextNames} (or reply *"BOOK"* to close pool early).`,
+              'OUTBOUND'
+            );
+          }
+        } else if (noMatch) {
+          addLog(`${target.name} (${senderName})`, 'NO', 'INBOUND');
+
+          setBuildings((prev) =>
+            prev.map((b) =>
+              b.id === target.id ? { ...b, optInStatus: 'DECLINED', orderedLiters: 0 } : b
+            )
+          );
+
+          const remaining = currentList.filter((b) => b.id !== target.id && b.optInStatus === 'PENDING');
+          if (remaining.length > 0) {
+            const nextNames = remaining.map((b) => b.name).join(', ');
+            addLog(
+              'JalMitra Bot',
+              `❌ *${target.name}* opted out.\nWaiting on: ${nextNames}.`,
+              'OUTBOUND'
+            );
+          }
+        }
+        return;
+      }
+
+      // 6. Unrecognized message fallback during POLLING
+      if (poolStateRef.current === 'POLLING') {
+        const sampleId = currentList[0]?.id ?? 'OAKWOOD';
+        addLog(`${senderName} (Telegram)`, rawText.trim(), 'INBOUND');
+        addLog(
+          'JalMitra Bot',
+          `❓ Unrecognized reply from ${senderName}. Please reply with:\n• \`YES 10000\` or \`${sampleId} YES 10000\`\n• \`NO\` or \`${sampleId} NO\`\n• \`BOOK\` to dispatch tanker`,
+          'OUTBOUND'
+        );
+      }
+    },
+    [addLog, handleForceCutoff, handleSimulateUnload, handleTriggerCron]
+  );
+
+  // 3. Poll Telegram getUpdates every 2.5s for incoming group replies
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollTelegram = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const offsetParam = lastUpdateId.current > 0 ? `?offset=${lastUpdateId.current + 1}` : '';
+        const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates${offsetParam}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ok || !Array.isArray(data.result) || cancelled) return;
+
+        for (const update of data.result) {
+          if (update.update_id <= lastUpdateId.current) continue;
+          lastUpdateId.current = update.update_id;
+
+          const msg = update.message;
+          if (!msg || typeof msg.text !== 'string') continue;
+
+          // Only process human messages from the target Telegram group sent after dashboard loaded
+          if (String(msg.chat?.id) !== TELEGRAM_CHAT_ID) continue;
+          if (msg.from?.is_bot) continue;
+          if (msg.date < bootTimestampSec.current) continue;
+
+          const senderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || 'Society Member';
+          handleTelegramReply(senderName, msg.text);
+        }
+      } catch (err) {
+        console.error('Telegram getUpdates error:', err);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const interval = setInterval(pollTelegram, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [handleTelegramReply]);
 
   // ---------- Derived values ----------
   const totalOrdered = buildings.reduce((sum, b) => sum + b.orderedLiters, 0);
@@ -684,7 +949,7 @@ export default function App() {
               </span>
             </div>
             <p style={{ margin: '4px 0 0', color: '#94a3b8', fontSize: '0.85rem' }}>
-              Automated Tanker Pooling, WhatsApp Coordination &amp; IoT Flow Audit
+              Automated Tanker Pooling, Telegram/WhatsApp Coordination &amp; IoT Flow Audit
             </p>
           </div>
 
@@ -694,7 +959,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={handleForceCutoff}
+              onClick={() => handleForceCutoff(false)}
               disabled={noCut}
               style={btn(poolState === 'EN_ROUTE', '#2563eb', noCut)}
             >
@@ -702,7 +967,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => handleSimulateUnload(false)}
+              onClick={() => handleSimulateUnload(false, true)}
               disabled={noCut}
               style={btn((poolState === 'UNLOADING' && !fraudMode) || poolState === 'VERIFIED', '#10b981', noCut)}
             >
@@ -710,7 +975,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => handleSimulateUnload(true)}
+              onClick={() => handleSimulateUnload(true, false)}
               disabled={noCut}
               style={btn(poolState === 'DISPUTED' || (poolState === 'UNLOADING' && fraudMode), '#dc2626', noCut)}
             >
@@ -810,10 +1075,10 @@ export default function App() {
             tankerPlate={tankerPlate}
           />
 
-          {/* Right: WhatsApp tracker */}
+          {/* Right: Telegram / WhatsApp tracker */}
           <div style={{ background: '#111827', border: '1px solid #1f2937', borderRadius: '12px', padding: '16px', display: 'flex', flexDirection: 'column' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-              <h2 style={{ margin: 0, fontSize: '1.05rem' }}>💬 Live WhatsApp Pool Tracker</h2>
+              <h2 style={{ margin: 0, fontSize: '1.05rem' }}>💬 Live Telegram Pool Tracker</h2>
               {poolState === 'POLLING' && (
                 <span style={{ background: '#7f1d1d', color: '#fca5a5', padding: '3px 9px', borderRadius: '999px', fontSize: '0.78rem', fontWeight: 700 }}>
                   ⏱ Cutoff in {Math.floor(pollSecondsLeft / 60)}:{String(pollSecondsLeft % 60).padStart(2, '0')}
@@ -850,7 +1115,7 @@ export default function App() {
                       <strong>{log.sender}</strong>
                       <span>{log.time}</span>
                     </div>
-                    <div>{log.message}</div>
+                    <div style={{ whiteSpace: 'pre-line' }}>{log.message}</div>
                   </div>
                 );
               })}
@@ -896,7 +1161,7 @@ export default function App() {
                 <tr style={{ borderBottom: '1px solid #1e293b', color: '#94a3b8' }}>
                   <th style={{ padding: '10px' }}>Society</th>
                   <th style={{ padding: '10px' }}>Pool Role</th>
-                  <th style={{ padding: '10px' }}>Ordered (WhatsApp)</th>
+                  <th style={{ padding: '10px' }}>Ordered (Telegram)</th>
                   <th style={{ padding: '10px' }}>Sensor-Measured (ESP32)</th>
                   <th style={{ padding: '10px' }}>Audit Variance</th>
                   <th style={{ padding: '10px' }}>Est. Savings vs Solo Tanker</th>

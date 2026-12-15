@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { generateAndSendInvoicePdf } from '../utils/invoicePdf';
 import type { Building, ClusterConfig, PoolState } from '../types';
 import {
   BULK_RATE_PER_10KL,
@@ -6,6 +7,7 @@ import {
   SOLO_SURGE_RATE_PER_10KL,
   TANKER,
 } from '../types';
+
 
 interface SplitInvoiceModalProps {
   isOpen: boolean;
@@ -50,6 +52,20 @@ export default function SplitInvoiceModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const tableCaptionId = useId();
+  const [sendingTg, setSendingTg] = useState<'IDLE' | 'SENDING' | 'SENT' | 'ERROR'>('IDLE');
+
+  const handleSendPdfToTelegram = async () => {
+    setSendingTg('SENDING');
+    const ok = await generateAndSendInvoicePdf({
+      cluster,
+      buildings,
+      poolState,
+      tankerPlate: effectiveTanker,
+      generatedAt,
+    });
+    setSendingTg(ok ? 'SENT' : 'ERROR');
+    setTimeout(() => setSendingTg('IDLE'), 3000);
+  };
 
   // Sync React isOpen prop with native <dialog> showModal() / close()
   useEffect(() => {
@@ -138,6 +154,8 @@ export default function SplitInvoiceModal({
       statusText,
     };
   });
+
+  
 
   const totals = rows.reduce(
     (acc, r) => ({
@@ -465,6 +483,20 @@ export default function SplitInvoiceModal({
           >
             🖨 Print / Save PDF Receipt
           </button>
+          <button
+            type="button"
+            onClick={handleSendPdfToTelegram}
+            disabled={sendingTg === 'SENDING'}
+            className="invoice-btn invoice-btn-print"
+          >
+            {sendingTg === 'SENDING'
+              ? '⏳ Uploading PDF...'
+              : sendingTg === 'SENT'
+              ? '✅ Sent to Telegram!'
+              : sendingTg === 'ERROR'
+              ? '❌ Upload Failed'
+              : '📤 Send PDF to Telegram'}
+          </button> 
         </div>
       </div>
     </dialog>
