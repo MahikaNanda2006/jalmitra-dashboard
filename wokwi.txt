@@ -1,0 +1,260 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// 1. Wokwi Built-in Wi-Fi (Do not change)
+const char* WIFI_SSID = "Wokwi-GUEST";
+const char* WIFI_PASSWORD = "";
+
+// 2. Your AWS IoT Core Sydney Endpoint
+const char* AWS_IOT_ENDPOINT = "a2h86ftncz7qzt-ats.iot.ap-southeast-2.amazonaws.com";
+const char* MQTT_TOPIC = "jalmitra/clusterB4/telemetry";
+const char* THING_NAME = "JalMitra_Oakwood_Sensor";
+
+// 3. AmazonRootCA1.pem
+const char AWS_CERT_CA[] = R"EOF(-----BEGIN CERTIFICATE-----
+MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
+ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6
+b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL
+MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv
+b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj
+ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM
+9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw
+IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6
+VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L
+93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm
+jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA
+A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI
+U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs
+N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv
+o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU
+5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy
+rqXRfboQnoZsG4q5WTP468SQvvG5
+-----END CERTIFICATE-----
+)EOF";
+
+// 4. Device certificate (...-certificate.pem.crt)
+const char AWS_CERT_CRT[] = R"EOF(-----BEGIN CERTIFICATE-----
+MIIDWTCCAkGgAwIBAgIUY4Kb7E4jY21m+fdM5ZjgoFm2DlMwDQYJKoZIhvcNAQEL
+BQAwTTFLMEkGA1UECwxCQW1hem9uIFdlYiBTZXJ2aWNlcyBPPUFtYXpvbi5jb20g
+SW5jLiBMPVNlYXR0bGUgU1Q9V2FzaGluZ3RvbiBDPVVTMB4XDTI2MTEyOTEyMzAz
+NVoXDTQ5MTIzMTIzNTk1OVowHjEcMBoGA1UEAwwTQVdTIElvVCBDZXJ0aWZpY2F0
+ZTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALAO8fzQ9ieaHqiAt5UE
+29PbY4I2vxcvHWY9Xm29EsVmAuklZQxQySp4uy5W+I+utWj/iWIZTCnwEEAsgO2M
+fDC0SDyDZUeN1rC9fXH7uEFIf4IlHkmF9Bs7UfRdVlb8qNJfMmXsKj0pdO+AwxBb
+GOEz6Kyym+PDXHdnqTvrhP3NRa/Ek7tpUMftPU8LdY6Rg2lQBCGeBb9wVmBslMiJ
+K+15QFES3ISEjHJOG75nh7u7s4ywGfLPxC0qfxJgyDMHmvwkuskslUIP08szfLEP
+gKZSw7x43qHwQacjhFT3tMp/6KmFRzK63vlcopgx/hLceNsSZjF2m/vSBJ4pKGQ0
+Yb8CAwEAAaNgMF4wHwYDVR0jBBgwFoAUSWCOxSaVvWbgLq+mzJiUXZ71JJgwHQYD
+VR0OBBYEFIiE2hAsZWxhamsdHoagOR20Iyn3MAwGA1UdEwEB/wQCMAAwDgYDVR0P
+AQH/BAQDAgeAMA0GCSqGSIb3DQEBCwUAA4IBAQAI4gwb8rYkRcWxFNQQMBYMHuE1
+CprU6x0tobSlBhTaKosHVsfla79rzlqxgH1ty9xLzAsgPXG3Wp8K0L+soy3p69qs
+x0RMpasbPuA579PlKQZCltXjserzXx1mibBGavfrBPvWBkyZWvBrokaBA+S+/YK0
+wZH6DmSF3N7NM7r+FfcHXjuc+RoiyisEz3zYvTxQHhP2g2bepg6iRarHimDSgbNm
+lzwuwJISZzweICYEVurO0zmBW/3Q0vPB4bdh8eOHSlDGNXIZbSSPzJLPGCVvu12m
+wFBlhwTywXSMYvJsgndUF9F8Xrv3e5ig4kVoTQ9lYHKNJuVG0jeMqhWhOFQv
+-----END CERTIFICATE-----
+)EOF";
+
+// 5. Private key (...-private.pem.key)
+const char AWS_CERT_PRIVATE[] = R"EOF(-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAsA7x/ND2J5oeqIC3lQTb09tjgja/Fy8dZj1ebb0SxWYC6SVl
+DFDJKni7Llb4j661aP+JYhlMKfAQQCyA7Yx8MLRIPINlR43WsL19cfu4QUh/giUe
+SYX0GztR9F1WVvyo0l8yZewqPSl074DDEFsY4TPorLKb48Ncd2epO+uE/c1Fr8ST
+u2lQx+09Twt1jpGDaVAEIZ4Fv3BWYGyUyIkr7XlAURLchISMck4bvmeHu7uzjLAZ
+8s/ELSp/EmDIMwea/CS6ySyVQg/TyzN8sQ+AplLDvHjeofBBpyOEVPe0yn/oqYVH
+Mrre+VyimDH+Etx42xJmMXab+9IEnikoZDRhvwIDAQABAoIBAHCFvMeWThzVdc7A
+JZUKe+0VhK3Oi6cnp6SWiGmetAaRwj58de6/GzMX4polX8uFH9CxsX6PKIyNL/Wz
++9rXNPBz6M80M2DeGF7xXOGivgqLaWMmkgrvoCpfaWvC09HYvZVm3nEh1YUtn90K
+8KDdeDNG1+i4ZsXVMJ3oFNOFHYSPwvU2MuGag2ULRc22+9OyVzY+vUrEm03Z+FI/
+79ZOBscwfKLFchlh9zgyBI84f3u+HOw40uUz6Q8RYjOhMaGY+B863+acL2GTPtVb
+dcpM43o8a3hblYSWvVkfOZD3KvNDuyVc2+Se5kRhM5b9o+W6Ht+RUfOaBDgyXjXp
+LOG2ShECgYEA6PGer5EFtAyREZwbV8jCrszl2h398NQz4RPmIz4Y7t/45Iy21rRd
+5lghj6jTHeZUmaAFeqB7K1el95krAPcRrWe70NV5/VBCu3j1zddOP/GX4RUiMTr2
+LSlLsQlwobkB4UMhuSv2qcXZ4frWnycL9ywI87FY+V0eHIuBT5yQNi0CgYEAwXvz
+KZv/3HG7nrrRQR6M9sKjbCvtZVkFcD/MfAoXRKLd4fmeD9G3F5LNPBjsLMmGGKz1
+VraCtxsnNL/zueS0XLEIEjhFlUG9cjwaJE8lj7mbnnpDdmgveS286roDRG/hEx2i
+N8FLaIIf05jKO+E6iwlnuzN8YcKJ9vWnFYanNxsCgYEAgUxEUZ1EtijXiRfGUZad
+AVu4JbbKEpgm58Mc1ekM++KUC4BTqJ9bE5VNo6kI7irAQLmC8QsM8wTmmaWKKjH5
+vO+8X3FvEf0v3VGJ1qSwyWt3azdI0Fyy8mReoDjmLM49TeTuXhMaCihJBVcvNA3/
+ZUYq/eEtytQ195AzyZXUsk0CgYA8y+bnbzZhnXc39DnmfWQL8bMKPW9WBjf4QoPN
+gho3nfmclSP+koY2qRFGTgqAND6nqElbGvRN9wFFyP8brWqjKZmAqB/tO3/80jfg
+quIBnG/yxzZFkY1BRYb0NsjqC0GtEQW1AU7houm/QmZhlG8h2y22HAJ8cXWKnTwI
+PoxyewKBgBKu3ebgTdYgKQR7TryArk/tEDFWFRIlybxll/2dy/Yt4sEi3rZ1eAbk
++xSEUiiK5uGZIoAF/xhE/UwD5XXyGKOQ/6RMD884+S5dAPzoe3LjxFg5igiWTdUx
+fJNWQBeFGREzh2+/b3VlQ2RMtebFAt7c8xQ/yJfvWT3aULbw5xib
+-----END RSA PRIVATE KEY-----
+)EOF";
+
+// Hardware Pins
+const int POT_PIN = 34;
+const int NORMAL_BTN_PIN = 14;   // Button 1: Apply normal slider flow
+const int TAMPER_BTN_PIN = 27;   // Button 2: Simulate Air-Pumping fraud
+
+int lastNormalBtnState = HIGH;
+int lastTamperBtnState = HIGH;
+
+float latchedFlowLpm = 0.0;
+float sumpLevelCm = 36.0;        // Starting sump depth (36cm / 200cm = 18%)
+bool isAirPumpingMode = false;   // True when tamper button is triggered
+
+WiFiClientSecure net;
+PubSubClient client(net);
+
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting to Wokwi Wi-Fi");
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    if (millis() - start > 15000) {
+      Serial.println("\nWi-Fi timeout, retrying...");
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      start = millis();
+    }
+  }
+  Serial.println("\nWi-Fi Connected!");
+}
+
+void syncTime() {
+  Serial.print("Syncing time");
+  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+  time_t now = time(nullptr);
+  while (now < 1700000000) {
+    delay(500);
+    Serial.print(".");
+    now = time(nullptr);
+  }
+  Serial.println("\nTime synced!");
+}
+
+void connectAWS() {
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+  }
+
+  Serial.print("Connecting to AWS IoT Core");
+  while (!client.connect(THING_NAME)) {
+    Serial.print(".");
+    Serial.print(client.state());
+    char errBuf[100];
+    if (net.lastError(errBuf, sizeof(errBuf)) < 0) {
+      Serial.print(" [TLS: ");
+      Serial.print(errBuf);
+      Serial.print("] ");
+    }
+    delay(2000);
+  }
+  Serial.println("\nConnected to AWS IoT Core!");
+}
+
+float readSliderFlow() {
+  int rawAdc = analogRead(POT_PIN);
+  float flowLpm = (rawAdc / 4095.0) * 120.0;
+  return round(flowLpm * 10.0) / 10.0;
+}
+
+void publishTelemetry() {
+  // Simulate physical sump water rise ONLY when real water is flowing (not air-pumping!)
+  if (!isAirPumpingMode && latchedFlowLpm > 15.0) {
+    float riseCm = (latchedFlowLpm / 100.0) * 15.0;
+    sumpLevelCm = min(200.0f, sumpLevelCm + riseCm);
+  }
+
+  StaticJsonDocument<256> doc;
+  doc["cluster_id"] = "B4";
+  doc["building_id"] = "OAKWOOD";
+  doc["flow_lpm"] = latchedFlowLpm;
+  doc["sump_level_cm"] = round(sumpLevelCm * 10.0) / 10.0;
+
+  char jsonBuffer[256];
+  serializeJson(doc, jsonBuffer);
+
+  bool published = client.publish(MQTT_TOPIC, jsonBuffer);
+  Serial.print(published ? "[SENT] " : "[FAILED] ");
+  Serial.println(jsonBuffer);
+}
+
+bool initialConnectSucceeded = false;
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  pinMode(NORMAL_BTN_PIN, INPUT_PULLUP);
+  pinMode(TAMPER_BTN_PIN, INPUT_PULLUP);
+
+  // 1. Connect Wi-Fi & NTP once
+  connectWiFi();
+  syncTime();
+
+  // 2. Configure TLS and MQTT once
+  net.setCACert(AWS_CERT_CA);
+  net.setCertificate(AWS_CERT_CRT);
+  net.setPrivateKey(AWS_CERT_PRIVATE);
+
+  client.setServer(AWS_IOT_ENDPOINT, 8883);
+  client.setKeepAlive(300);   // 5-minute keepalive to prevent idle drops
+  client.setBufferSize(512);
+
+  // 3. Connect to AWS IoT Core ONCE at boot
+  connectAWS();
+  initialConnectSucceeded = true;
+
+  // 4. Latch and send initial slider reading once on boot
+  latchedFlowLpm = readSliderFlow();
+  Serial.println("Ready! GPIO 14 = Apply Normal Flow | GPIO 27 = Simulate Air-Pumping Fraud");
+  publishTelemetry();
+}
+
+void loop() {
+  // Never call connectAWS() again; only maintain the existing session
+  if (client.connected()) {
+    client.loop();
+  } else if (initialConnectSucceeded) {
+    Serial.println("[WARN] AWS IoT disconnected. Reconnect disabled as requested.");
+    initialConnectSucceeded = false; // Print warning only once
+  }
+
+  // Button 1 (GPIO 14): Apply Normal Slider Flow
+  int currNormal = digitalRead(NORMAL_BTN_PIN);
+  if (lastNormalBtnState == HIGH && currNormal == LOW) {
+    delay(50);
+    if (digitalRead(NORMAL_BTN_PIN) == LOW) {
+      isAirPumpingMode = false;
+      latchedFlowLpm = readSliderFlow();
+      Serial.print(">>> NORMAL FLOW APPLIED: ");
+      Serial.print(latchedFlowLpm);
+      Serial.println(" L/min <<<");
+      if (client.connected()) {
+        publishTelemetry();
+      } else {
+        Serial.println("[SKIPPED] Not connected to AWS IoT.");
+      }
+    }
+  }
+  lastNormalBtnState = currNormal;
+
+  // Button 2 (GPIO 27): Simulate Air-Pumping / Pressure Spike Tamper
+  int currTamper = digitalRead(TAMPER_BTN_PIN);
+  if (lastTamperBtnState == HIGH && currTamper == LOW) {
+    delay(50);
+    if (digitalRead(TAMPER_BTN_PIN) == LOW) {
+      isAirPumpingMode = true;
+      latchedFlowLpm = 115.0;  // High pressure/flow burst with ZERO sump rise
+      Serial.println("!!! TAMPER SIMULATED: 115.0 L/min AIR-PUMPING BURST (0 cm sump rise) !!!");
+      if (client.connected()) {
+        publishTelemetry();
+      } else {
+        Serial.println("[SKIPPED] Not connected to AWS IoT.");
+      }
+    }
+  }
+  lastTamperBtnState = currTamper;
+}
